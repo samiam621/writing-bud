@@ -13,6 +13,7 @@ this thin means "how do I start this thing?" always has an obvious answer.
 
 import uvicorn
 
+
 # NOTE: the saved writing memory is loaded by the lifespan hook in api.py,
 # which runs no matter HOW the server is started — `python main.py` here, or
 # `uvicorn api:app ...` on Render. (It used to be loaded in this file, which
@@ -28,3 +29,4 @@ if __name__ == "__main__":
     #     uvicorn api:app --host 0.0.0.0 --port $PORT
     # (0.0.0.0 = accept outside connections; $PORT is assigned by Render.)
     uvicorn.run("api:app", host="127.0.0.1", port=8000, reload=True)
+    
