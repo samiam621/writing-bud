@@ -74,6 +74,7 @@ def require_api_key(x_api_key: str = Header(default="")):
 
 def owner_for_key(gemini_key: str) -> str:
     """
+    key is used to identify the owner
     Turn a user's Gemini API key into the `owner` label stamped on their
     chunks in the FAISS memory (see embeddings.StyleMemory).
 

@@ -162,17 +162,6 @@ def _rejected_key_response(exc: Exception, ctx: GeminiContext) -> HTTPException 
 # ---------------------------------------------------------------------------
 @app.get("/health", dependencies=[Depends(rate_limit)])
 def health(x_api_key: str = Header(default="")):
-    """
-    Returns a tiny JSON blob so you can confirm the server is alive.
-    Invaluable while building the extension: hit this first to rule out
-    "is the backend even running?" before debugging anything else.
-
-    This endpoint stays unauthenticated on purpose — Render's health checker
-    can't send custom headers, and a bare "ok" costs nothing and reveals
-    nothing. It IS rate-limited, and the chunk count (mildly interesting to a
-    stranger, useful to you) only appears when a valid API key is sent — which
-    the extension always does.
-    """
     body = {"status": "ok"}
     if is_valid_key(x_api_key):
         body["chunks_in_memory"] = memory.index.ntotal
@@ -190,17 +179,6 @@ async def ingest_file(
 ):
     """
     Receives an uploaded file, turns it into chunks, and stores them.
-
-    Flow (each step is a call into another file — this endpoint is just glue):
-        save upload to a temp path
-          -> ingestion.ingest(path)   -> list[str] chunks
-          -> memory.add_chunks(chunks) -> stored in FAISS
-          -> memory.save()             -> persisted to disk
-
-    BYOK: `ctx` (resolved from the X-Gemini-Key header) decides which key
-    pays for the embeddings and which owner label the chunks are stored
-    under. No header -> server key + "default" owner, same as always.
-
     Returns how many chunks were stored.
     """
     # Fast reject when the client declares its size up front. Honest clients
@@ -212,11 +190,8 @@ async def ingest_file(
             detail=f"File too large — the limit is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
         )
 
-    # Validate the file type BEFORE writing anything to disk. Order matters:
-    # letting ingestion.read_file() reject the extension later would mean
-    # we'd already accepted arbitrary bytes onto the filesystem. Checking here
-    # means unsupported uploads never touch disk at all. (The message lists
-    # the allowed types — that's public info from our own docs, not a leak.)
+    # Validate the file type BEFORE writing anything to disk.
+   
     suffix = os.path.splitext(file.filename or "")[1].lower()
     if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
         raise HTTPException(
@@ -264,10 +239,7 @@ async def ingest_file(
         # this message is ours (written in embeddings.py), safe to show.
         raise HTTPException(status_code=507, detail=str(e))
     except ValueError:
-        # A file with an allowed extension but contents we couldn't parse.
-        # Log the real reason; the client just learns the category. str(e)
-        # here can come from deep inside pypdf/python-docx and may embed
-        # paths or library internals — that stays in the log.
+        
         logger.exception("Failed to parse upload %r", file.filename)
         raise HTTPException(status_code=400, detail="Could not read that file — is it a valid document?")
     except Exception as exc:

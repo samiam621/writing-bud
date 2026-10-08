@@ -89,15 +89,7 @@ def read_file(path: str) -> str:
 # STEP 2: clean the text
 # ---------------------------------------------------------------------------
 def clean_text(text: str) -> str:
-    """
-    Tidy raw text so the embeddings aren't polluted by junk whitespace.
 
-    - Collapse runs of spaces/tabs into a single space.
-    - Collapse 3+ blank lines into a single blank line (keeps paragraph breaks).
-    - Strip leading/trailing whitespace.
-
-    Small step, but messy whitespace produces noisier vectors, so it's worth it.
-    """
     # \r\n (Windows newlines) -> \n so line handling is consistent.
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # Multiple spaces/tabs -> one space.

@@ -42,15 +42,16 @@ INDEX_PATH = config.INDEX_PATH            # where the FAISS index is saved
 TEXTS_PATH = config.TEXTS_PATH            # where the chunk texts are saved
 TOP_K = config.TOP_K                      # how many chunks to retrieve by default
 MAX_TOTAL_CHUNKS = config.MAX_TOTAL_CHUNKS  # hard ceiling on index size
+MAX_CHUNKS_PER_OWNER = config.MAX_CHUNKS_PER_OWNER  # ceiling per user
 DEFAULT_OWNER = config.DEFAULT_OWNER      # owner label while there's one shared key
 
 
 class MemoryFullError(Exception):
     """
     Raised by add_chunks when an upload would push the index past
-    MAX_TOTAL_CHUNKS. A dedicated exception (rather than a generic ValueError)
-    lets api.py turn exactly this case into a clear HTTP response without
-    accidentally swallowing real bugs.
+    a memory capacity limit. A dedicated exception (rather than a generic
+    ValueError) lets api.py return a clear HTTP response without accidentally
+    swallowing real bugs.
     """
 
 # FAISS needs the vector length up front to size the index correctly. EMBED_DIM
@@ -160,8 +161,8 @@ class StyleMemory:
         key is used, which is exactly the pre-BYOK behavior.
 
         Steps:
-          0. Refuse if this would push the index past MAX_TOTAL_CHUNKS —
-             checked BEFORE embedding so a rejected upload costs zero API calls.
+          0. Refuse if this would exceed the per-owner or total limit — checked
+             BEFORE embedding so a rejected upload costs zero API calls.
           1. Embed the chunks into vectors.
           2. Add those vectors to the FAISS index.
           3. Append matching entry records IN THE SAME ORDER, so positions
@@ -175,6 +176,15 @@ class StyleMemory:
         # Step 0: capacity check. Without a ceiling, enough uploads exhaust
         # RAM (every vector lives in memory) and slow every search (IndexFlatIP
         # scans all vectors linearly).
+        # Per-owner cap first: one user can only fill their own share.
+        owned = sum(1 for e in self.entries if e["owner"] == owner)
+        if owned + len(chunks) > MAX_CHUNKS_PER_OWNER:
+            remaining = max(0, MAX_CHUNKS_PER_OWNER - owned)
+            raise MemoryFullError(
+                f"Your memory is full: this file needs {len(chunks)} chunks but you "
+                f"have {remaining} of {MAX_CHUNKS_PER_OWNER} slots left. "
+                "Delete some samples and try again."
+            )
         if self.index.ntotal + len(chunks) > MAX_TOTAL_CHUNKS:
             remaining = max(0, MAX_TOTAL_CHUNKS - self.index.ntotal)
             raise MemoryFullError(

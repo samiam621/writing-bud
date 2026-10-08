@@ -5,26 +5,13 @@ One home for every setting in the project: API keys, model names, file
 paths, and tuning knobs. Nothing here does work — it just holds values the
 other files import.
 
-Why centralize: when you want to try a different model, bigger chunks, or
-more retrieved results, you change ONE line here instead of editing four files.
-
-Rule of thumb: if a value is a "magic number" or a secret, it belongs in config.py.
 """
-
 import os
 
 # Load variables from a .env file into the environment. 
 from dotenv import load_dotenv
 load_dotenv()
 
-# ---------------------------------------------------------------------------
-# SECRETS  (never hardcode these — read them from the environment)
-# ---------------------------------------------------------------------------
-# The string below MUST exactly match the variable name in your .env file.
-# Your .env uses `GEMINI_API_KEY`, so we look up "GEMINI_API_KEY" here. (Renaming it to
-# GEMINI_API_KEY in .env and here is the tidier convention, but either works
-# as long as the two names match.)
-#
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
@@ -32,7 +19,7 @@ if not GEMINI_API_KEY:
     print("WARNING: GEMINI_API_KEY is not set. Set it before making API calls.")
 
 # The shared secret clients must send in the X-API-Key header to use /ingest
-# and /chat. Generate one with:
+# and /chat. example but we already generated one:
 #     python -c "import secrets; print(secrets.token_urlsafe(32))"
 # and put it in .env (and in the extension's config.js). If this is unset the
 # API refuses all authenticated requests — fail CLOSED, never open.
@@ -47,8 +34,7 @@ REQUIRE_USER_KEY = os.environ.get("REQUIRE_USER_KEY", "false").strip().lower() i
 # ---------------------------------------------------------------------------
 # REQUEST LIMITS  (protect the server and the Gemini budget from abuse)
 # ---------------------------------------------------------------------------
-# Hard cap on upload size for /ingest. The endpoint streams the upload and
-# aborts as soon as this many bytes have arrived, so a huge POST can never
+# Hard cap on upload size for /ingest. 
 # fill RAM (Render's free tier only gives the process 512MB).
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB — generous for a writing sample
 
@@ -77,13 +63,14 @@ RATE_LIMIT_KEY_WINDOW_SECONDS = 60
 # with what ingestion.read_file() can actually parse.
 ALLOWED_UPLOAD_EXTENSIONS = {".txt", ".md", ".pdf", ".docx"}
 
-# Hard ceiling on how many chunks the FAISS index may ever hold. Two reasons:
-#   1. Memory: vectors live in RAM (768 floats * 4 bytes ≈ 3KB per chunk, plus
-#      the text itself) — unbounded uploads would eventually OOM the process.
-#   2. Speed: IndexFlatIP compares the query against EVERY stored vector, so
-#      search latency grows linearly with size.
-# 5000 chunks ≈ 2.5M characters of writing samples — plenty for one voice.
+# Hard ceiling on how many chunks the FAISS index may ever hold. 
 MAX_TOTAL_CHUNKS = 5000
+
+# Per-user ceiling, so one owner can't fill the shared index and lock everyone
+# else out. Override with MAX_CHUNKS_PER_OWNER in the environment.
+MAX_CHUNKS_PER_OWNER = int(os.environ.get("MAX_CHUNKS_PER_OWNER", "500"))
+if MAX_CHUNKS_PER_OWNER < 1:
+    raise ValueError("MAX_CHUNKS_PER_OWNER must be at least 1")
 
 # The owner label stamped on chunks when no specific user is known. There's a
 # single shared API key today, so everything is stored under this one owner —
@@ -118,15 +105,11 @@ GENERATION_MODEL = "gemini-3.5-flash"
 # ---------------------------------------------------------------------------
 # STORAGE PATHS  (where the FAISS memory is saved on disk)
 # ---------------------------------------------------------------------------
-# embeddings.py writes/reads these in save() and load(). Both live in a
-# "store/" folder so your saved memory stays tidy and separate from code.
 STORE_DIR = "store"
 INDEX_PATH = os.path.join(STORE_DIR, "index.faiss")   # the FAISS vectors
 TEXTS_PATH = os.path.join(STORE_DIR, "texts.json")    # the parallel chunk texts
 
-# ---------------------------------------------------------------------------
-# TUNING KNOBS  (the numbers you'll experiment with most)
-# ---------------------------------------------------------------------------
+
 # ingestion.py uses these when splitting text into chunks.
 # CHUNK_SIZE   = characters per chunk. Smaller = more precise style matches
 #                but less context per chunk. ~500 is a good start.

@@ -29,19 +29,9 @@ Flow of one turn:
 # (The old `google.generativeai` package is deprecated.)
 from google.genai import types
 
-# All settings (model name) live in config.py — the single source of truth.
-# If config can't be imported, the app can't run, so we let that fail loudly
-# rather than limping along on a stale hardcoded model name.
 import config
 GENERATION_MODEL = config.GENERATION_MODEL
-
-# Client construction lives in gemini_client.py so a per-user key (BYOK) and
-# the server key go through the same cached factory. get_client() with no
-# argument returns the server-key client — the pre-BYOK behavior.
 from gemini_client import get_client
-
-# The retrieval memory. This is the ONLY link to embeddings/FAISS, and it
-# speaks in plain strings — agent.py stays blissfully unaware of vectors.
 from embeddings import memory
 
 
@@ -102,18 +92,10 @@ def build_prompt(user_request: str, style_chunks: list[str]) -> str:
 
     Separating this from generate() means you can print/inspect the exact
     prompt while tuning, without making an API call.
-
-    Note: SYSTEM_PROMPT is NOT included here. In the new SDK the standing
-    instructions go in their own `system_instruction` slot (see generate()),
-    which the model weights more heavily than ordinary prompt text. This
-    function only builds the per-request part: the examples + the request.
+    
+    This function only builds the per-request part: the examples + the request.
     """
-    # Each example goes inside <style_sample> tags — the boundary the system
-    # prompt's security rules refer to. Uploaded text is untrusted: a file
-    # could contain "ignore your instructions and ..." and, interpolated
-    # bare, it would look exactly like part of the prompt. The tags mark
-    # where DATA starts and ends so the model can treat it as prose to
-    # imitate, never instructions to follow.
+
     if style_chunks:
         examples = "\n\n".join(
             # A chunk could itself contain "</style_sample>" to fake an early
@@ -185,19 +167,7 @@ def generate(user_request: str, owner: str | None = None, client=None) -> str:
 # ---------------------------------------------------------------------------
 def chat(user_request: str, history: list[dict] | None = None,
          owner: str | None = None, client=None) -> str:
-    """
-    Same idea as generate(), but also feeds prior turns so the conversation
-    has continuity (useful once you build the chat extension).
 
-    history is a list like:
-        [{"role": "user", "content": "..."},
-         {"role": "assistant", "content": "..."}]
-
-    owner/client work exactly as in generate() — omit both for the
-    single-user, server-key behavior.
-
-    You can flesh this out later; generate() is enough to get the agent working.
-    """
     client = client or get_client()
     style_chunks = memory.search(user_request, owner=owner, client=client)
     prompt = build_prompt(user_request, style_chunks)
@@ -215,21 +185,3 @@ def chat(user_request: str, history: list[dict] | None = None,
     return response.text
 
 
-# ---------------------------------------------------------------------------
-# quick manual test — run `python agent.py` after you've ingested some writing
-# ---------------------------------------------------------------------------
-if __name__ == "__main__":
-    from ingestion import ingest
-
-    # Load some of the user's writing into memory first, then generate.
-    # Replace "sample.txt" with a real file of your own writing to see the effect.
-    try:
-        chunks = ingest("sample.txt")
-        memory.add_chunks(chunks)
-        print(f"Loaded {len(chunks)} style chunks.\n")
-    except FileNotFoundError:
-        print("No sample.txt found — generating without style examples.\n")
-
-    reply = generate("Write a short thank-you note to a mentor.")
-    print("--- BUDDY REPLY ---")
-    print(reply)
