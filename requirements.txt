@@ -1,6 +1,7 @@
 # Web layer
 fastapi
-uvicorn
+# 0.55.0 drops Python 3.10: the deploy/runtime must be Python >= 3.11.
+uvicorn==0.55.0
 python-multipart
 
 # Gemini + retrieval
