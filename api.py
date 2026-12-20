@@ -17,7 +17,7 @@ Endpoints:
     DELETE /memory      - delete the caller's stored writing            (sign-in required)
     GET  /me            - who am I, and do I have a key saved?          (sign-in required)
     PUT  /key           - check + save the user's Gemini key, encrypted (sign-in required)
-    DELETE /key         - remove the saved key (back to the free tier)  (sign-in required)
+    DELETE /key         - remove the saved key                          (sign-in required)
     GET  /health        - is the server up? (open, but rate-limited)
 
 Every endpoint is rate-limited per client IP. Everything except /health needs
@@ -31,7 +31,6 @@ The `app` object defined here is what main.py launches.
 import logging
 import os
 import tempfile
-from contextlib import asynccontextmanager
 from typing import NamedTuple
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
@@ -39,42 +38,34 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 import db
+import embeddings
 from agent import generate
-from config import ALLOWED_UPLOAD_EXTENSIONS, FREE_DAILY_REQUESTS, MAX_MESSAGE_CHARS, MAX_UPLOAD_BYTES
+from config import ALLOWED_UPLOAD_EXTENSIONS, MAX_MESSAGE_CHARS, MAX_UPLOAD_BYTES
 from crypto import KeyCryptoError, decrypt_key, encrypt_key
-from embeddings import MemoryFullError, memory
+from embeddings import MemoryFullError
 
 # BYOK: the cached client factory and the "was it the key's fault?" test.
 from gemini_client import get_client, is_auth_error
 
-# The three building blocks. Note we import the SHARED `memory` instance so
-# every request reads/writes the same FAISS index.
+# Reads an uploaded file and splits it into chunks.
 from ingestion import ingest
 
 # The guards (see security.py) and the limits they enforce (see config.py).
 from security import User, current_user, rate_limit, rate_limit_user
 
 # Errors get logged HERE, in full, with tracebacks — and only here. What goes
-# back over HTTP is a generic message. str(some_exception) from pypdf/faiss/
+# back over HTTP is a generic message. str(some_exception) from pypdf/psycopg/
 # genai can contain absolute paths, library versions, and stack context: free
 # reconnaissance for an attacker probing the API with malformed input. The
 # rule: the log gets the truth, the client gets a category.
 logger = logging.getLogger("writing_buddy")
 
-# Startup/shutdown hook. Code before `yield` runs once, when the server
-# starts accepting requests; code after would run at shutdown. Loading the
-# saved memory HERE (not in main.py) matters for deployment: Render starts
-# the app with `uvicorn api:app ...`, which never executes main.py — if the
-# load lived there, production would boot with an empty index every time.
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    memory.load()
-    print(f"Loaded memory: {memory.index.ntotal} chunks ready.")
-    yield
-
 # Create the application object. The title shows up in the auto-generated
 # docs at http://127.0.0.1:8000/docs — a free UI for testing your endpoints.
-app = FastAPI(title="Writing Buddy API", lifespan=lifespan)
+# (There's no startup step any more: the old FAISS index had to be loaded
+# from disk on boot. Everything now lives in Postgres, so the server holds
+# no state of its own and can restart, redeploy, or run as several copies.)
+app = FastAPI(title="Writing Buddy API")
 
 # ---------------------------------------------------------------------------
 # CORS — let the browser extension / other origins call this API
@@ -108,14 +99,13 @@ class ChatRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Who pays for a request: the user's saved key, or ours (the free tier)
+# Which Gemini key a request uses: always the user's own (bring your own key)
 # ---------------------------------------------------------------------------
 class GeminiContext(NamedTuple):
-    """Everything downstream code needs to know about the caller's key,
+    """Everything downstream code needs for a Gemini-spending request,
     resolved ONCE per request by gemini_context() below."""
-    client: object   # the genai client to bill this request's Gemini calls to
+    client: object   # genai client built from the user's own key
     owner: str       # whose chunks to read/write: the caller's Google account ID
-    user_supplied: bool  # True when the user's own key pays
 
 
 def _db(fn, *args):
@@ -151,50 +141,37 @@ def _decrypt_or_503(stored: str) -> str:
 def gemini_context(user: User = Depends(current_user)) -> GeminiContext:
     """
     FastAPI dependency for routes that spend Gemini quota (/chat, /ingest).
-    Decides who PAYS. Whose DATA is used is always the signed-in account.
 
-      - User saved a key  -> decrypt it here, right before the Gemini call,
-                             and the user's own quota pays. No daily cap.
-      - No saved key      -> free tier: OUR key pays, so count the request
-                             and refuse once today's cap is used up.
+    Bring-your-own-key only: the user's saved key is decrypted here, right
+    before the Gemini call, and their own quota pays. No saved key means no
+    Gemini call at all. The developer's key is never used (there's no code
+    path to it: see gemini_client.get_client).
 
     The decrypted key goes straight into the client and is never logged,
     stored, or sent back to the browser.
-
-    Note the count happens BEFORE the work, so a request that later fails
-    still counts. That's deliberate: counting after would let a script fire
-    many requests at once and have them all pass the check.
     """
     stored = _db(db.upsert_user, user.id, user.email)
-    if stored:
-        return GeminiContext(client=get_client(_decrypt_or_503(stored)), owner=user.id, user_supplied=True)
-
-    used_today = _db(db.count_request, user.id)
-    if used_today > FREE_DAILY_REQUESTS:
-        # 429 = "too many requests". The message is the prompt to bring a key.
+    if not stored:
+        # 403, not 401. 401 means "your sign-in is bad", and the extension
+        # answers a 401 by refreshing the Google token and retrying. Here the
+        # sign-in is fine; the user just hasn't added a key yet.
         raise HTTPException(
-            status_code=429,
-            detail=(
-                f"You've used today's {FREE_DAILY_REQUESTS} free requests. "
-                "Add your own Gemini key in the Writing Buddy side panel to keep going."
-            ),
+            status_code=403,
+            detail="Add your Gemini API key in the Writing Buddy side panel to use Buddy.",
         )
-    return GeminiContext(client=get_client(None), owner=user.id, user_supplied=False)
+    return GeminiContext(client=get_client(_decrypt_or_503(stored)), owner=user.id)
 
 
-def _rejected_key_response(exc: Exception, ctx: GeminiContext) -> HTTPException | None:
+def _rejected_key_response(exc: Exception) -> HTTPException | None:
     """
-    If `exc` is Gemini rejecting a USER-supplied key, return the 401 the
-    caller should raise; otherwise None (meaning: not the key's fault, let
-    the endpoint's normal error handling run).
-
-    Only fires for user-supplied keys on purpose: if the SERVER key is bad,
-    that's our misconfiguration — the client can't fix it, so they should
-    see the generic 5xx, and the truth goes to the log as always.
+    If `exc` is Gemini rejecting the user's key, return the 403 the caller
+    should raise; otherwise None (meaning: not the key's fault, let the
+    endpoint's normal error handling run). 403 rather than 401 for the same
+    reason as in gemini_context: the Google sign-in itself is fine.
     """
-    if ctx.user_supplied and is_auth_error(exc):
+    if is_auth_error(exc):
         return HTTPException(
-            status_code=401,
+            status_code=403,
             detail="Your saved Gemini key was rejected (it may have been revoked). Update it in the side panel.",
         )
     return None
@@ -264,20 +241,19 @@ async def ingest_file(
                 tmp.write(chunk)
 
         chunks = ingest(tmp_path)          # read + clean + chunk
-        added = memory.add_chunks(
+        added = embeddings.add_chunks(
             chunks,
             owner=ctx.owner,
             source=file.filename or "upload",
             client=ctx.client,
-        )
-        memory.save()                      # persist so it survives a restart
+        )                                  # stored in Postgres; nothing to save to disk
 
     except HTTPException:
         # Our own deliberate rejections (e.g. the 413 size cap above) — let
         # them pass through untouched instead of being re-wrapped below.
         raise
     except MemoryFullError as e:
-        # The index is at MAX_TOTAL_CHUNKS. 507 "Insufficient Storage" — and
+        # The user is at MAX_CHUNKS_PER_OWNER. 507 "Insufficient Storage", and
         # this message is ours (written in embeddings.py), safe to show.
         #
         # "from None" (here and below): raising inside an except makes Python
@@ -292,9 +268,9 @@ async def ingest_file(
     except Exception as exc:
         # A rejected USER key is the one failure the caller can actually fix,
         # so it gets its own clear 401 instead of the generic 500 below.
-        if rejected := _rejected_key_response(exc, ctx):
+        if rejected := _rejected_key_response(exc):
             raise rejected from exc
-        # Anything else (faiss, the embedding API, disk) — same rule: full
+        # Anything else (the database, the embedding API, disk) — same rule: full
         # traceback to the log, a generic 500 to the client.
         logger.exception("Ingest failed for upload %r", file.filename)
         raise HTTPException(status_code=500, detail="Something went wrong storing that file. Try again.") from None
@@ -326,7 +302,7 @@ def chat_endpoint(request: ChatRequest, ctx: GeminiContext = Depends(gemini_cont
         reply = generate(request.message, owner=ctx.owner, client=ctx.client)
     except Exception as exc:
         # A rejected USER key gets a clear, fixable 401 (see the helper).
-        if rejected := _rejected_key_response(exc, ctx):
+        if rejected := _rejected_key_response(exc):
             raise rejected from exc
         # Same policy as /ingest: the full error (often a genai exception
         # that names models, quotas, or internals) goes to the log; the
@@ -349,18 +325,17 @@ def forget_me(user: User = Depends(current_user)):
     from anything the caller typed. There's no "owner" parameter, so a
     request can only ever delete the caller's own data.
 
-    It doesn't need a Gemini key: the vectors are rebuilt from the local FAISS
-    index, so no Gemini call is made. That's why it asks for current_user and
-    not gemini_context (which would wrongly demand a key).
+    It doesn't need a Gemini key: it's a plain DELETE in Postgres, no Gemini
+    call. That's why it asks for current_user and not gemini_context (which
+    would wrongly demand a key).
 
     Returns {"deleted_chunks": N}. N=0 (a clean 200) when the user had nothing
     stored: deleting twice is not an error.
     """
     try:
-        removed = memory.delete_owner(user.id)
+        removed = db.delete_chunks(user.id)
     except Exception:
-        # delete_owner rebuilds the index and writes to disk; a failure there
-        # (faiss, or the filesystem) is ours, not the caller's. Full traceback
+        # A database failure is ours, not the caller's. Full traceback
         # to the log, a generic category to the client — same policy as above.
         logger.exception("Memory deletion failed")
         raise HTTPException(status_code=500, detail="Couldn't clear your data. Try again in a moment.") from None
@@ -378,7 +353,7 @@ def me(user: User = Depends(current_user)):
     the key never travels back to the browser.
     """
     stored = _db(db.upsert_user, user.id, user.email)
-    return {"email": user.email, "has_key": bool(stored), "free_requests_per_day": FREE_DAILY_REQUESTS}
+    return {"email": user.email, "has_key": bool(stored)}
 
 
 # ---------------------------------------------------------------------------
@@ -420,10 +395,11 @@ def save_key(body: KeyRequest, user: User = Depends(current_user)):
 
 
 # ---------------------------------------------------------------------------
-# DELETE /key  — remove the saved key (back to the free tier)
+# DELETE /key  — remove the saved key
 # ---------------------------------------------------------------------------
 @app.delete("/key", dependencies=[Depends(rate_limit), Depends(rate_limit_user)])
 def remove_key(user: User = Depends(current_user)):
-    """Writing samples are untouched: they belong to the account, not the key."""
+    """Writing samples are untouched: they belong to the account, not the key.
+    Until a new key is saved, /chat and /ingest answer 403."""
     _db(db.set_gemini_key, user.id, None)
     return {"has_key": False}

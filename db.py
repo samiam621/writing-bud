@@ -71,36 +71,77 @@ def get_gemini_key(google_id: str) -> str | None:
     return row[0] if row else None
 
 
-def count_request(google_id: str) -> int:
-    """Add one to today's request count and return the new total."""
+# ---------------------------------------------------------------------------
+# Writing-sample chunks (the chunks table, using pgvector)
+# ---------------------------------------------------------------------------
+
+def _vector(values: list[float]) -> str:
+    """
+    Format a vector the way pgvector reads it: "[0.1,0.2,...]". Passed as a
+    normal %s parameter and cast with ::vector in the SQL, so this needs no
+    extra Python package.
+    """
+    return "[" + ",".join(map(str, values)) + "]"
+
+
+def count_chunks(google_id: str) -> int:
     with _connect() as conn:
-        # Interview question: why one statement? The obvious version is
-        # "SELECT the count, check it in Python, then UPDATE count + 1". If two
-        # requests arrive together, both SELECT 49, both pass a cap of 50, and
-        # both run, so the user gets 51. That's a race condition.
-        # A single UPDATE fixes it: Postgres locks the row while it updates, so
-        # the second request waits and then sees the first one's result. Each
-        # caller gets back its own number (50, then 51), and the cap check uses that.
-        # The CASE handles the daily reset in the same step: if the stored date
-        # isn't today, today's count starts over at 1.
-        row = conn.execute(
-            """
-            UPDATE users SET
-                usage_count = CASE WHEN usage_date = CURRENT_DATE THEN usage_count + 1 ELSE 1 END,
-                usage_date = CURRENT_DATE
-            WHERE google_id = %s
-            RETURNING usage_count
-            """,
-            (google_id,),
-        ).fetchone()
-    # No row means the user was never upserted. Fail closed: don't treat an
-    # unknown user as "0 requests used".
-    if row is None:
-        raise LookupError("unknown user; call upsert_user at sign-in first")
-    return row[0]
+        return conn.execute("SELECT count(*) FROM chunks WHERE google_id = %s", (google_id,)).fetchone()[0]
+
+
+def add_chunks(google_id: str, source: str, texts: list[str], vectors: list[list[float]], cap: int) -> bool:
+    """
+    Store chunks for one user, unless that would push them past `cap`.
+    Returns False (and writes nothing) if it would.
+
+    Race condition (same idea as before): two uploads at once could both
+    count 450, both add 100, and end at 650 with a cap of 500. Locking the
+    user's row first (FOR UPDATE) makes the second upload wait until the
+    first has committed, so it counts the real total. All of it happens in
+    one transaction: either every chunk is stored or none are.
+    """
+    with _connect() as conn:
+        conn.execute("SELECT 1 FROM users WHERE google_id = %s FOR UPDATE", (google_id,))
+        have = conn.execute("SELECT count(*) FROM chunks WHERE google_id = %s", (google_id,)).fetchone()[0]
+        if have + len(texts) > cap:
+            return False
+        with conn.cursor() as cur:
+            # executemany sends all rows in one go instead of one round trip each.
+            cur.executemany(
+                "INSERT INTO chunks (google_id, source, text, embedding) VALUES (%s, %s, %s, %s::vector)",
+                [(google_id, source, t, _vector(v)) for t, v in zip(texts, vectors, strict=True)],
+            )
+    return True
+
+
+def search_chunks(google_id: str, query_vector: list[float], k: int) -> list[str]:
+    """
+    The user's k chunks most similar to the query.
+
+    `<=>` is pgvector's cosine distance: 0 = same direction (same meaning),
+    larger = less alike. ORDER BY it ascending gives the closest first.
+    Cosine ignores vector length, so the embeddings don't need normalizing
+    (FAISS needed that step; Postgres doesn't).
+
+    WHERE google_id = %s is the privacy guarantee: one user's writing can
+    never show up in another user's results.
+    """
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT text FROM chunks WHERE google_id = %s ORDER BY embedding <=> %s::vector LIMIT %s",
+            (google_id, _vector(query_vector), k),
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def delete_chunks(google_id: str) -> int:
+    """'Delete my writing samples'. Returns how many rows were removed."""
+    with _connect() as conn:
+        return conn.execute("DELETE FROM chunks WHERE google_id = %s", (google_id,)).rowcount
 
 
 def delete_user(google_id: str) -> None:
-    """'Forget me': remove the user's row, including their encrypted key."""
+    """'Forget me': remove the user's row, including their encrypted key.
+    Their chunks go too, via ON DELETE CASCADE in schema.sql."""
     with _connect() as conn:
         conn.execute("DELETE FROM users WHERE google_id = %s", (google_id,))

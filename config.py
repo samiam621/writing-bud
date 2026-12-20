@@ -14,11 +14,6 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-
-if not GEMINI_API_KEY:
-    print("WARNING: GEMINI_API_KEY is not set. Set it before making API calls.")
-
 # Who is allowed to call the API: anyone signed in with Google THROUGH OUR
 # EXTENSION. This is the OAuth client ID from Google Cloud Console (type
 # "Chrome Extension"); the same value goes in manifest.json's "oauth2" block.
@@ -41,15 +36,6 @@ if not GOOGLE_CLIENT_ID:
 # a secret: env var only, never committed.
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
-# FREE TIER: users with no saved Gemini key run on GEMINI_API_KEY (yours),
-# up to this many Gemini-spending requests per day (/chat and /ingest).
-# After that they're asked to add their own key.
-#
-# Why a cap at all: without one, a single user (or a script with one Google
-# account) could run up an unlimited bill on your key. The per-minute limit
-# in security.py slows them down; this puts a ceiling on the whole day.
-# Set it to 0 to turn the free tier off (everyone must bring a key).
-FREE_DAILY_REQUESTS = int(os.environ.get("FREE_DAILY_REQUESTS", "20"))
 
 # ---------------------------------------------------------------------------
 # REQUEST LIMITS  (protect the server and the Gemini budget from abuse)
@@ -83,20 +69,15 @@ RATE_LIMIT_KEY_WINDOW_SECONDS = 60
 # with what ingestion.read_file() can actually parse.
 ALLOWED_UPLOAD_EXTENSIONS = {".txt", ".md", ".pdf", ".docx"}
 
-# Hard ceiling on how many chunks the FAISS index may ever hold.
-MAX_TOTAL_CHUNKS = 5000
-
-# Per-user ceiling, so one owner can't fill the shared index and lock everyone
-# else out. Override with MAX_CHUNKS_PER_OWNER in the environment.
+# Per-user ceiling on stored chunks, so one user can't fill the database (and
+# our hosting bill). ~500 chunks is ~250KB of writing: plenty for a style.
+# There's no global cap any more: that existed because FAISS kept every
+# user's vectors in one in-memory index. In Postgres each user's rows are
+# separate, so one user filling up can't lock anyone else out.
+# Override with MAX_CHUNKS_PER_OWNER in the environment.
 MAX_CHUNKS_PER_OWNER = int(os.environ.get("MAX_CHUNKS_PER_OWNER", "500"))
 if MAX_CHUNKS_PER_OWNER < 1:
     raise ValueError("MAX_CHUNKS_PER_OWNER must be at least 1")
-
-# The owner label stamped on chunks when no specific user is known. There's a
-# single shared API key today, so everything is stored under this one owner —
-# but every chunk carries the column, so adding real per-user keys later is a
-# code change, not a data migration.
-DEFAULT_OWNER = "default"
 
 # ---------------------------------------------------------------------------
 # MODELS  (which Gemini models to use for each job)
@@ -109,9 +90,9 @@ DEFAULT_OWNER = "default"
 # (The new google-genai SDK takes the bare name, no "models/" prefix.)
 EMBED_MODEL = "gemini-embedding-001"
 
-# Length of the vectors we request from EMBED_MODEL. Must match EMBED_DIM in
-# embeddings.py, which sizes the FAISS index. 768 keeps parity with the old
-# text-embedding-004 setup; valid values for gemini-embedding-001 are 768/1536/3072.
+# Length of the vectors we request from EMBED_MODEL. Must match the
+# vector(768) column in schema.sql: Postgres rejects any other length.
+# Valid values for gemini-embedding-001 are 768/1536/3072; 768 keeps rows small.
 EMBED_DIM = 768
 
 # Writes the actual responses. agent.py uses this. "flash" is fast and cheap;
@@ -121,13 +102,6 @@ EMBED_DIM = 768
 # the current fast/cheap generation model verified working on this key. To see
 # what your key can use, call client.models.list() and filter for generateContent.
 GENERATION_MODEL = "gemini-3.5-flash"
-
-# ---------------------------------------------------------------------------
-# STORAGE PATHS  (where the FAISS memory is saved on disk)
-# ---------------------------------------------------------------------------
-STORE_DIR = "store"
-INDEX_PATH = os.path.join(STORE_DIR, "index.faiss")   # the FAISS vectors
-TEXTS_PATH = os.path.join(STORE_DIR, "texts.json")    # the parallel chunk texts
 
 
 # ingestion.py uses these when splitting text into chunks.

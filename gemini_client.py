@@ -9,26 +9,27 @@ from functools import lru_cache
 from google import genai
 from google.genai import errors
 
-import config
-
 
 @lru_cache(maxsize=64)
 def _client_for(key: str) -> genai.Client:
-    """Build (once) and cache the client for a given key. Internal — callers
-    go through get_client() so the server-key fallback lives in one place."""
+    """Build (once) and cache the client for a given key. Internal: callers
+    go through get_client(), which refuses an empty key first."""
     return genai.Client(api_key=key)
 
 
-def get_client(api_key: str | None = None) -> genai.Client:
+def get_client(api_key: str) -> genai.Client:
     """
-    Return a Gemini client for `api_key`, falling back to the server key
-    when none is given.
+    Return a Gemini client for the USER's key. There is no server key.
 
-    This fallback is the whole backward-compatibility story: every caller
-    that existed before BYOK passes nothing and gets exactly the client the
-    old module-level singletons would have been.
+    This used to fall back to the developer's own GEMINI_API_KEY when no key
+    was given. That fallback is gone on purpose: Writing Buddy is bring-your-
+    own-key only, so there must be no code path that can spend the
+    developer's quota. An empty key is a bug upstream, so we stop loudly
+    instead of quietly sending a keyless request.
     """
-    return _client_for(api_key or config.GEMINI_API_KEY)
+    if not api_key:
+        raise ValueError("get_client needs the user's Gemini key; there is no server key")
+    return _client_for(api_key)
 
 
 def is_auth_error(exc: BaseException) -> bool:

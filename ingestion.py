@@ -12,15 +12,15 @@ How it connects to the other files:
     api.py / your script  ── calls ──►  ingest("essay.txt")  ── returns list[str]
                                                                       │
                                           embeddings.py ◄─────────────┘
-                                          memory.add_chunks(chunks)
+                                          embeddings.add_chunks(chunks, ...)
 
 So the handoff is exactly one line:
 
     from ingestion import ingest
-    from embeddings import memory
+    import embeddings
 
     chunks = ingest("essay.txt")   # list[str]
-    memory.add_chunks(chunks)      # store them
+    embeddings.add_chunks(chunks, owner=..., source="essay.txt", client=...)
 
 `ingest()` is the only function other files need. The three helpers below
 (read_file, clean_text, chunk_text) are the steps it runs internally.
@@ -142,11 +142,11 @@ def ingest(path: str) -> list[str]:
 
     Input:  a file path.
     Output: list[str] of clean chunks, ready to hand straight to
-            embeddings.memory.add_chunks(...).
+            embeddings.add_chunks(...).
 
     Usage:
         chunks = ingest("essay.txt")
-        memory.add_chunks(chunks)
+        embeddings.add_chunks(chunks, owner=..., source="essay.txt", client=...)
     """
     raw = read_file(path)      # step 1
     cleaned = clean_text(raw)  # step 2

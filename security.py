@@ -44,7 +44,8 @@ from config import (
 # Before this, a user WAS their Gemini key: we hashed the key and used the
 # hash as their ID. That breaks in three ways:
 #   1. Change your key -> you become a different person and lose your data.
-#   2. No key -> no identity, so a free tier (where WE pay) is impossible.
+#   2. No key -> no identity, so a user couldn't even sign in before adding
+#      one, and paid tiers later would have nothing to attach to.
 #   3. The key is a payment credential. Making it double as a login means it
 #      has to travel on every request just to say who you are.
 # A Google account ID ("sub") never changes, every user has one, and it says

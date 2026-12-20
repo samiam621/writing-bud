@@ -6,10 +6,10 @@ response that sounds like the user.
 
 It leans on two other files and knows nothing about their internals:
 
-    embeddings.py  ── memory.search(prompt) ──►  list[str] of style chunks
+    embeddings.py  ── embeddings.search(prompt) ──►  list[str] of style chunks
     config.py      ── the generation model name + API key
 
-Crucially, agent.py NEVER sees FAISS. It just asks memory.search() for the
+Crucially, agent.py NEVER sees the database. It just asks embeddings.search() for the
 most relevant passages of the user's writing and gets back plain strings.
 That clean boundary means you can rewrite your prompt strategy here without
 touching storage/search, and vice versa.
@@ -17,7 +17,7 @@ touching storage/search, and vice versa.
 Flow of one turn:
     user request
         │
-        ├─► memory.search(request)         # get the user's most similar writing
+        ├─► embeddings.search(request)     # get the user's most similar writing
         │         └─► list[str] style chunks
         │
         ├─► build_prompt(request, chunks)  # assemble the instruction for Gemini
@@ -30,8 +30,7 @@ Flow of one turn:
 from google.genai import types
 
 import config
-from embeddings import memory
-from gemini_client import get_client
+import embeddings
 
 GENERATION_MODEL = config.GENERATION_MODEL
 
@@ -86,7 +85,7 @@ def build_prompt(user_request: str, style_chunks: list[str]) -> str:
 
     Input:
         user_request  - what the user wants written
-        style_chunks  - list[str] straight from memory.search()
+        style_chunks  - list[str] straight from embeddings.search()
     Output:
         one prompt string.
 
@@ -121,7 +120,7 @@ def build_prompt(user_request: str, style_chunks: list[str]) -> str:
 # ---------------------------------------------------------------------------
 # THE MAIN ENTRY POINT — retrieve, build, generate
 # ---------------------------------------------------------------------------
-def generate(user_request: str, owner: str | None = None, client=None) -> str:
+def generate(user_request: str, *, owner: str, client) -> str:
     """
     Produce a reply written in the user's style.
 
@@ -129,25 +128,21 @@ def generate(user_request: str, owner: str | None = None, client=None) -> str:
         from agent import generate
         reply = generate("write a birthday message for my coworker")
 
-    BYOK parameters (both optional — omit them and you get the pre-BYOK
-    behavior exactly):
-        owner  - only retrieve style chunks tagged with this owner, so one
-                 user's prose never colors another user's voice. None means
-                 search everything (right for single-user/local use).
-        client - the genai client (and therefore the API key) that pays for
-                 the calls. None means the server key via get_client().
+    Parameters:
+        owner  - the user's Google account ID. Only their chunks are
+                 searched, so one user's prose never colors another's voice.
+                 Required: there's no "search everyone" mode.
+        client - the genai client built from the USER's key, which pays for
+                 the calls. Required (the `*` makes it keyword-only): there
+                 is no server key to fall back on.
 
     Steps:
       1. Ask embeddings for the most stylistically relevant chunks.
       2. Build the full prompt from those chunks + the request.
       3. Send it to Gemini and return the text.
     """
-    # Resolve the client ONCE so retrieval and generation are guaranteed to
-    # bill the same key — half-and-half would be a confusing quota mystery.
-    client = client or get_client()
-
-    # 1. Retrieve style. memory.search returns list[str]; agent never sees FAISS.
-    style_chunks = memory.search(user_request, owner=owner, client=client)
+    # 1. Retrieve style. embeddings.search returns list[str]; agent never sees the database.
+    style_chunks = embeddings.search(user_request, owner=owner, client=client)
 
     # 2. Build the per-request part of the prompt (examples + request).
     prompt = build_prompt(user_request, style_chunks)
@@ -166,10 +161,8 @@ def generate(user_request: str, owner: str | None = None, client=None) -> str:
 # OPTIONAL next step: multi-turn chat with memory of the conversation
 # ---------------------------------------------------------------------------
 def chat(user_request: str, history: list[dict] | None = None,
-         owner: str | None = None, client=None) -> str:
-
-    client = client or get_client()
-    style_chunks = memory.search(user_request, owner=owner, client=client)
+         *, owner: str, client) -> str:
+    style_chunks = embeddings.search(user_request, owner=owner, client=client)
     prompt = build_prompt(user_request, style_chunks)
 
     # Prepend a simple text transcript of the history so the model has context.

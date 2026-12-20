@@ -4,7 +4,8 @@ If DATABASE_URL is set, it uses that database (point it at a throwaway one:
 the test creates and deletes rows). Otherwise it starts a temporary Postgres
 from Homebrew's postgresql@18, runs the checks, and stops it again.
 A real database, not a fake, because the things worth testing (ON CONFLICT,
-the CASE reset, CURRENT_DATE) only behave correctly inside Postgres.
+pgvector similarity, row locking, ON DELETE CASCADE) only happen inside Postgres.
+Needs the pgvector extension installed (Homebrew: brew install pgvector).
 """
 import os
 import subprocess
@@ -14,6 +15,7 @@ from pathlib import Path
 import psycopg
 
 import db
+import embeddings
 
 PG_BIN = Path("/opt/homebrew/opt/postgresql@18/bin")
 SCRATCH = Path("/private/tmp/claude-503/s/450768347320/scratchpad")
@@ -57,21 +59,46 @@ def checks():
     db.set_gemini_key(gid, None)
     assert db.get_gemini_key(gid) is None
 
-    assert db.count_request(gid) == 1
-    assert db.count_request(gid) == 2
+    # --- chunks (pgvector) ---
+    def axis(i):
+        # A 768-long vector pointing along one axis: easy to reason about.
+        v = [0.0] * 768
+        v[i] = 1.0
+        return v
 
-    # Pretend the count is from yesterday: the next request must start over at 1.
-    with psycopg.connect(db.DATABASE_URL) as conn:
-        conn.execute(
-            "UPDATE users SET usage_count = 40, usage_date = CURRENT_DATE - 1 WHERE google_id = %s", (gid,)
-        )
-    assert db.count_request(gid) == 1
+    other = "test-sub-other"
+    db.delete_user(other)
+    db.upsert_user(other, "other@example.com")
+    assert db.add_chunks(gid, "a.txt", ["north", "east"], [axis(0), axis(1)], cap=10)
+    assert db.add_chunks(other, "b.txt", ["secret"], [axis(0)], cap=10)
 
+    # Closest first, and only this user's rows (privacy).
+    assert db.search_chunks(gid, axis(0), k=5) == ["north", "east"]
+    assert db.search_chunks(gid, axis(1), k=1) == ["east"]
+    assert "secret" not in db.search_chunks(gid, axis(0), k=5)
+
+    # The cap is enforced in the database and writes nothing when exceeded.
+    assert db.add_chunks(gid, "c.txt", ["x"] * 9, [axis(2)] * 9, cap=10) is False
+    assert db.count_chunks(gid) == 2
+
+    # embeddings.add_chunks refuses BEFORE embedding (no Gemini call spent).
+    calls = []
+    embeddings._embed = lambda texts, client: calls.append(texts) or [axis(3)] * len(texts)
+    embeddings.MAX_CHUNKS_PER_OWNER = 3
     try:
-        db.count_request("nobody")
-        raise SystemExit("FAIL: counted a request for an unknown user")
-    except LookupError:
+        embeddings.add_chunks(["a", "b"], owner=gid, source="d.txt", client=None)
+        raise SystemExit("FAIL: went over the per-user cap")
+    except embeddings.MemoryFullError:
         pass
+    assert calls == []
+    assert embeddings.add_chunks(["a"], owner=gid, source="d.txt", client=None) == 1
+
+    assert db.delete_chunks(gid) == 3
+    assert db.count_chunks(other) == 1  # other user's data untouched
+
+    # Deleting a user removes their chunks too (ON DELETE CASCADE).
+    db.delete_user(other)
+    assert db.count_chunks(other) == 0
 
     db.delete_user(gid)
     assert db.get_gemini_key(gid) is None

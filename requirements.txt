@@ -5,8 +5,6 @@ python-multipart
 
 # Gemini + retrieval
 google-genai
-faiss-cpu
-numpy
 
 # Config + validation
 python-dotenv
