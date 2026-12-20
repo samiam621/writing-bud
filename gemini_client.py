@@ -32,7 +32,7 @@ def get_client(api_key: str | None = None) -> genai.Client:
 
 
 def is_auth_error(exc: BaseException) -> bool:
-   
+
     if not isinstance(exc, errors.APIError):
         return False
     if exc.code in (401, 403):

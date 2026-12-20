@@ -10,7 +10,6 @@ actual routes live in api.py; all the logic lives in the other files.
 """
 import uvicorn
 
-
 if __name__ == "__main__":
 
     # "api:app" tells uvicorn: import the `app` object from api.py.
@@ -21,4 +20,3 @@ if __name__ == "__main__":
     #     uvicorn api:app --host 0.0.0.0 --port $PORT
     # (0.0.0.0 = accept outside connections; $PORT is assigned by Render.)
     uvicorn.run("api:app", host="127.0.0.1", port=8000, reload=True)
-    

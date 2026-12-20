@@ -1,0 +1,36 @@
+# Ruff: the linter for this backend. Run from backend/:
+#     ../.venv/bin/ruff check .          # list problems
+#     ../.venv/bin/ruff check . --fix    # fix the ones Ruff can fix safely
+#
+# Each rule family below is a set of checks. The code before each name is
+# what you'll see in Ruff's output (e.g. "F401" = an F rule).
+
+line-length = 110
+
+[lint]
+select = [
+    "F",   # Pyflakes: real bugs. Unused imports, undefined names, unused variables.
+    "E",   # pycodestyle errors: basic formatting mistakes.
+    "W",   # pycodestyle warnings: trailing whitespace, blank lines with spaces.
+    "I",   # isort: imports in a consistent order, so diffs stay small.
+    "B",   # flake8-bugbear: code that runs but probably isn't what you meant
+           #   (e.g. a mutable default argument shared between calls).
+    "S",   # flake8-bandit: security. Hardcoded secrets, unsafe eval, SQL built
+           #   from strings, requests with no timeout. Most important one here.
+]
+ignore = [
+    "E501",  # line too long. Long teaching comments are fine; don't nag about them.
+]
+
+[lint.per-file-ignores]
+# Tests are plain scripts that use `assert` on purpose. Bandit warns about
+# assert (Python skips it when run with -O), which only matters in app code.
+# S105-S107 flag strings that look like passwords; tests use fake tokens like "tok".
+"test_*.py" = ["S101", "S105", "S106", "S107"]
+
+[lint.flake8-bugbear]
+# B008 normally warns about calling a function in a default argument, because
+# the call runs once at import and the result is shared by every call. FastAPI
+# uses Depends()/Header()/File() there on purpose, as markers it reads; they're
+# never shared state. Tell Ruff these are safe.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.File", "fastapi.Query"]

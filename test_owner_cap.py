@@ -1,11 +1,13 @@
 """Run: python test_owner_cap.py  — checks the per-owner cap without calling Gemini."""
+import faiss
 import numpy as np
+
 import embeddings
-from embeddings import StyleMemory, MemoryFullError
+from embeddings import MemoryFullError, StyleMemory
 
 owner_limit = embeddings.MAX_CHUNKS_PER_OWNER
 m = StyleMemory.__new__(StyleMemory)
-import faiss
+
 m.index = faiss.IndexFlatIP(embeddings.EMBED_DIM)
 m.entries = []
 m._embed = lambda chunks, client: np.ones((len(chunks), embeddings.EMBED_DIM), dtype="float32")

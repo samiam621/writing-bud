@@ -1,16 +1,16 @@
 """
 security.py
 ===========
-Everything that guards the API lives here: API-key auth and rate limiting.
-api.py attaches these as FastAPI dependencies; no other file imports this.
+Everything that guards the API lives here: sign-in checks and rate limiting.
+api.py attaches these as FastAPI dependencies.
 
 Two guards:
-    require_api_key - rejects any request whose X-API-Key header doesn't match
-                      config.API_KEY. Fail-closed: no key configured on the
-                      server means NOBODY gets in (503), not everybody.
-    rate_limit      - per-client-IP sliding window. At most
-                      config.RATE_LIMIT_REQUESTS requests per
-                      config.RATE_LIMIT_WINDOW_SECONDS, else 429.
+    current_user - proves WHO is calling. The extension sends a Google access
+                   token; we ask Google whether it's real and whether it was
+                   issued to our extension. The answer gives us the user's
+                   Google account ID, which is their identity everywhere.
+    rate_limit   - per-client-IP sliding window (plus rate_limit_user, a
+                   stricter per-account window on the endpoints that cost money).
 
 The limiter is in-memory, which is exactly right for a single uvicorn process
 (what Render's free tier runs). If you ever scale to multiple processes or
@@ -18,83 +18,118 @@ machines, each one gets its own counter — swap this for a shared store
 (e.g. Redis) at that point.
 """
 
-import hashlib
-import secrets
+import json
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import defaultdict, deque
+from typing import NamedTuple
 
-from fastapi import Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request
 
 from config import (
-    API_KEY,
-    DEFAULT_OWNER,
-    RATE_LIMIT_REQUESTS,
-    RATE_LIMIT_WINDOW_SECONDS,
+    GOOGLE_CLIENT_ID,
     RATE_LIMIT_KEY_REQUESTS,
     RATE_LIMIT_KEY_WINDOW_SECONDS,
+    RATE_LIMIT_REQUESTS,
+    RATE_LIMIT_WINDOW_SECONDS,
 )
 
-
 # ---------------------------------------------------------------------------
-# API-key auth
+# Google sign-in
 # ---------------------------------------------------------------------------
+#
+# WHY IDENTITY COMES FROM GOOGLE AND NOT FROM THE GEMINI KEY (interview Q!)
+# Before this, a user WAS their Gemini key: we hashed the key and used the
+# hash as their ID. That breaks in three ways:
+#   1. Change your key -> you become a different person and lose your data.
+#   2. No key -> no identity, so a free tier (where WE pay) is impossible.
+#   3. The key is a payment credential. Making it double as a login means it
+#      has to travel on every request just to say who you are.
+# A Google account ID ("sub") never changes, every user has one, and it says
+# nothing about billing. Identity and payment are now separate concerns.
 
-def is_valid_key(candidate: str) -> bool:
+class User(NamedTuple):
+    id: str      # Google's "sub": a permanent, unique account number. Use this
+                 # as the primary key — NOT the email, which a user can change.
+    email: str   # for display and for contacting users; never used as an ID
+
+
+_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+
+
+def _fetch_tokeninfo(token: str) -> dict | None:
     """
-    True if `candidate` matches the configured key.
+    Ask Google to describe an access token. Returns its claims (sub, email,
+    aud, ...) or None if Google says the token is invalid or expired.
 
-    secrets.compare_digest takes the same time whether the first or last
-    character differs, so an attacker can't recover the key by timing
-    responses (a plain `==` short-circuits on the first mismatch).
+    Why ask Google at all? An ACCESS token (what chrome.identity hands out) is
+    an opaque string — unlike an ID token it isn't a signed JWT we can verify
+    ourselves. Only Google knows what it means, so we ask.
+
+    We POST the token in the body instead of putting it in the URL: URLs end
+    up in logs and proxies, and the token is a credential for ~1 hour.
+
+    Network failures (URLError) are deliberately NOT caught here: "Google is
+    unreachable" and "your token is fake" need different answers (503 vs 401),
+    so the caller decides.
     """
-    return bool(API_KEY) and secrets.compare_digest(candidate, API_KEY)
+    body = urllib.parse.urlencode({"access_token": token}).encode()
+    try:
+        with urllib.request.urlopen(_TOKENINFO_URL, data=body, timeout=5) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError:
+        # Google answers 400 for a bad/expired token. HTTPError is a subclass
+        # of URLError, so it must be caught here, before the caller's handler.
+        return None
 
 
-def require_api_key(x_api_key: str = Header(default="")):
+def verify_google_token(token: str) -> User:
     """
-    FastAPI dependency: reject the request unless X-API-Key is correct.
+    Turn a Google access token into a User, or raise the right HTTP error.
 
-    FastAPI turns the parameter name `x_api_key` into the header name
-    "X-API-Key" automatically. Attach with Depends(require_api_key).
+    The three checks, and what each one stops:
+      - Google recognises the token -> stops made-up or expired tokens.
+      - aud == our client ID         -> stops tokens issued to OTHER apps
+                                        (see GOOGLE_CLIENT_ID in config.py).
+      - sub is present               -> no account ID means no identity, so
+                                        don't let it through with a blank one.
     """
-    if not API_KEY:
-        # Server-side misconfiguration, not the client's fault: 503, and stay
-        # closed rather than falling open with no auth at all.
-        raise HTTPException(
-            status_code=503,
-            detail="Server has no WRITING_BUDDY_API_KEY configured.",
-        )
-    if not is_valid_key(x_api_key):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+    if not GOOGLE_CLIENT_ID:
+        # Our misconfiguration, not the caller's fault -> 503, and stay closed.
+        raise HTTPException(status_code=503, detail="Server sign-in is not configured.")
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in with Google to use Writing Buddy.")
+    try:
+        info = _fetch_tokeninfo(token)
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        # Couldn't reach Google, or it sent back non-JSON. The token might be
+        # fine, so a 401 ("you're not signed in") would be a lie. 503 instead.
+        raise HTTPException(status_code=503, detail="Couldn't check your sign-in with Google. Try again.") from None
+    if not info or info.get("aud") != GOOGLE_CLIENT_ID or not info.get("sub"):
+        raise HTTPException(status_code=401, detail="Your sign-in expired or isn't valid. Sign in again.")
+    return User(id=info["sub"], email=info.get("email", ""))
 
 
-# ---------------------------------------------------------------------------
-# BYOK owner derivation
-# ---------------------------------------------------------------------------
-
-def owner_for_key(gemini_key: str) -> str:
+# ponytail: one call to Google per request (~100ms). If that latency matters,
+# cache verified tokens in memory until their "exp" time.
+def current_user(authorization: str = Header(default="")) -> User:
     """
-    key is used to identify the owner
-    Turn a user's Gemini API key into the `owner` label stamped on their
-    chunks in the FAISS memory (see embeddings.StyleMemory).
+    FastAPI dependency: read "Authorization: Bearer <token>" and return the
+    caller as a User. Attach with Depends(current_user).
 
-    Why a hash: the owner column is persisted to disk in texts.json, and the
-    raw key is a secret that must never be written anywhere. sha256 gives a
-    stable, one-way identifier: the same key always maps to the same owner
-    (so a user always finds their own writing again), but the key can't be
-    recovered from what's stored. 16 hex chars = 64 bits — far beyond any
-    collision risk at this app's scale, and short enough to keep the JSON tidy.
+    "Bearer" is the standard way to send a token over HTTP. partition(" ")
+    splits "Bearer abc" into ("Bearer", " ", "abc"); anything not starting
+    with Bearer is treated as no token at all.
 
-    An empty key (the server-key fallback path) maps to DEFAULT_OWNER — the
-    label every pre-BYOK chunk already carries — so fallback users keep
-    seeing exactly the data they always have.
-
-    NEVER log or store the raw key; this hash is the only derivative of it
-    that may leave process memory.
+    FastAPI caches a dependency's result within one request, so when several
+    dependencies on a route all ask for current_user, Google is asked once.
     """
-    if not gemini_key:
-        return DEFAULT_OWNER
-    return hashlib.sha256(gemini_key.encode("utf-8")).hexdigest()[:16]
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        token = ""
+    return verify_google_token(token.strip())
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +137,7 @@ def owner_for_key(gemini_key: str) -> str:
 # ---------------------------------------------------------------------------
 
 # Rate limiting is HYBRID (see config.py): a generous per-IP window on every
-# endpoint (the volumetric layer) plus a strict per-credential window on the
+# endpoint (the volumetric layer) plus a strict per-account window on the
 # endpoints that spend Gemini quota (the authentication layer). Both layers
 # share one sliding-window implementation, _check_window; they differ only in
 # which TABLE they count in and what a "bucket" means.
@@ -110,7 +145,7 @@ def owner_for_key(gemini_key: str) -> str:
 # Layer 1 table: ip -> deque of request timestamps (monotonic seconds).
 _hits: dict[str, deque] = defaultdict(deque)
 
-# Layer 2 table: credential bucket -> deque of request timestamps. Kept
+# Layer 2 table: Google account ID -> deque of request timestamps. Kept
 # separate from _hits so the two windows can't interfere with each other.
 _key_hits: dict[str, deque] = defaultdict(deque)
 
@@ -175,24 +210,17 @@ def rate_limit(request: Request):
     _check_window(_hits, _client_ip(request), RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SECONDS)
 
 
-def rate_limit_key(request: Request, x_gemini_key: str = Header(default="")):
+def rate_limit_user(user: User = Depends(current_user)):
     """
-    Layer 2 (authentication) dependency: a strict budget per CREDENTIAL on
-    the endpoints that spend Gemini quota. 429 after RATE_LIMIT_KEY_REQUESTS
-    requests in RATE_LIMIT_KEY_WINDOW_SECONDS from the same credential.
+    Layer 2 dependency: a strict budget per ACCOUNT on the endpoints that
+    spend Gemini quota. 429 after RATE_LIMIT_KEY_REQUESTS requests in
+    RATE_LIMIT_KEY_WINDOW_SECONDS from the same Google account.
 
-    Bucket choice is the whole point:
-      - BYOK caller  -> bucket = hash of their Gemini key. Rotating IPs
-        doesn't help an abuser; the budget follows the key.
-      - Fallback caller (no key) -> bucket = their IP, but counted in THIS
-        window, not layer 1's. Why not one shared "default" bucket? All
-        fallback users would then split a single 10/min budget, and one
-        noisy neighbor would starve everyone. Per-IP keeps them separate
-        until REQUIRE_USER_KEY makes the fallback path go away entirely.
+    Why per account and not per IP: an abuser can switch IPs for free (VPN,
+    phone hotspot), but making a new Google account is real effort. The
+    budget follows the person, wherever they connect from.
 
-    Only the sha256-derived bucket label ever touches the table — the raw
-    key is never stored (same rule as owner_for_key).
+    Depends(current_user) means a request with no valid sign-in is rejected
+    before it's even counted.
     """
-    x_gemini_key = x_gemini_key.strip()
-    bucket = f"key:{owner_for_key(x_gemini_key)}" if x_gemini_key else f"ip:{_client_ip(request)}"
-    _check_window(_key_hits, bucket, RATE_LIMIT_KEY_REQUESTS, RATE_LIMIT_KEY_WINDOW_SECONDS)
+    _check_window(_key_hits, user.id, RATE_LIMIT_KEY_REQUESTS, RATE_LIMIT_KEY_WINDOW_SECONDS)

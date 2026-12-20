@@ -1,11 +1,4 @@
 """
-Ingestion layer: raw files -> clean text -> chunks.
-
-This file only knows how to read files and split text. It does NOT know
-about embeddings or Gemini. That separation matters: if tomorrow you add
-support for .rtf files, you only touch this file.
-"""
-"""
 ingestion.py
 ============
 This file turns a raw uploaded file into clean, bite-sized text chunks.
@@ -40,6 +33,7 @@ import re
 # them in one place. If config can't be imported the app can't run, so we let
 # that fail loudly rather than fall back to values that could drift out of sync.
 import config
+
 CHUNK_SIZE = config.CHUNK_SIZE        # characters per chunk
 CHUNK_OVERLAP = config.CHUNK_OVERLAP  # characters shared between neighbors
 

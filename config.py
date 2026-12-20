@@ -8,8 +8,9 @@ other files import.
 """
 import os
 
-# Load variables from a .env file into the environment. 
+# Load variables from a .env file into the environment.
 from dotenv import load_dotenv
+
 load_dotenv()
 
 
@@ -18,23 +19,42 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 if not GEMINI_API_KEY:
     print("WARNING: GEMINI_API_KEY is not set. Set it before making API calls.")
 
-# The shared secret clients must send in the X-API-Key header to use /ingest
-# and /chat. example but we already generated one:
-#     python -c "import secrets; print(secrets.token_urlsafe(32))"
-# and put it in .env (and in the extension's config.js). If this is unset the
-# API refuses all authenticated requests — fail CLOSED, never open.
-API_KEY = os.environ.get("WRITING_BUDDY_API_KEY", "")
+# Who is allowed to call the API: anyone signed in with Google THROUGH OUR
+# EXTENSION. This is the OAuth client ID from Google Cloud Console (type
+# "Chrome Extension"); the same value goes in manifest.json's "oauth2" block.
+#
+# Why we check it: Google signs tokens for thousands of apps. A token minted
+# for some other app is still a real Google token, but its "aud" (audience)
+# field names THAT app's client ID, not ours. Comparing aud to this value is
+# what stops someone replaying a token from another site against our server.
+#
+# It's not a secret (it ships in the manifest), so leaking it is harmless.
+# If it's unset we fail CLOSED: every request gets 503, never "let everyone in".
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 
-if not API_KEY:
-    print("WARNING: WRITING_BUDDY_API_KEY is not set. /ingest and /chat will reject all requests.")
+if not GOOGLE_CLIENT_ID:
+    print("WARNING: GOOGLE_CLIENT_ID is not set. Every signed-in request will be rejected.")
 
 
-REQUIRE_USER_KEY = os.environ.get("REQUIRE_USER_KEY", "false").strip().lower() in ("1", "true", "yes")
+# Where the users table lives (see schema.sql, db.py). A full Postgres URL,
+# e.g. Supabase's "connection string". It contains the DB password, so it's
+# a secret: env var only, never committed.
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+
+# FREE TIER: users with no saved Gemini key run on GEMINI_API_KEY (yours),
+# up to this many Gemini-spending requests per day (/chat and /ingest).
+# After that they're asked to add their own key.
+#
+# Why a cap at all: without one, a single user (or a script with one Google
+# account) could run up an unlimited bill on your key. The per-minute limit
+# in security.py slows them down; this puts a ceiling on the whole day.
+# Set it to 0 to turn the free tier off (everyone must bring a key).
+FREE_DAILY_REQUESTS = int(os.environ.get("FREE_DAILY_REQUESTS", "20"))
 
 # ---------------------------------------------------------------------------
 # REQUEST LIMITS  (protect the server and the Gemini budget from abuse)
 # ---------------------------------------------------------------------------
-# Hard cap on upload size for /ingest. 
+# Hard cap on upload size for /ingest.
 # fill RAM (Render's free tier only gives the process 512MB).
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB — generous for a writing sample
 
@@ -63,7 +83,7 @@ RATE_LIMIT_KEY_WINDOW_SECONDS = 60
 # with what ingestion.read_file() can actually parse.
 ALLOWED_UPLOAD_EXTENSIONS = {".txt", ".md", ".pdf", ".docx"}
 
-# Hard ceiling on how many chunks the FAISS index may ever hold. 
+# Hard ceiling on how many chunks the FAISS index may ever hold.
 MAX_TOTAL_CHUNKS = 5000
 
 # Per-user ceiling, so one owner can't fill the shared index and lock everyone

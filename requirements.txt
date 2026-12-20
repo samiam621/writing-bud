@@ -15,3 +15,9 @@ pydantic
 # File parsing for /ingest
 pypdf
 python-docx
+
+# Encrypting stored Gemini keys (crypto.py)
+cryptography
+
+# Postgres driver for the users table (db.py)
+psycopg[binary]

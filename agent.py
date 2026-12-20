@@ -30,10 +30,10 @@ Flow of one turn:
 from google.genai import types
 
 import config
-GENERATION_MODEL = config.GENERATION_MODEL
-from gemini_client import get_client
 from embeddings import memory
+from gemini_client import get_client
 
+GENERATION_MODEL = config.GENERATION_MODEL
 
 # ---------------------------------------------------------------------------
 # THE SYSTEM PROMPT — the agent's standing instructions (its "personality")
@@ -92,7 +92,7 @@ def build_prompt(user_request: str, style_chunks: list[str]) -> str:
 
     Separating this from generate() means you can print/inspect the exact
     prompt while tuning, without making an API call.
-    
+
     This function only builds the per-request part: the examples + the request.
     """
 

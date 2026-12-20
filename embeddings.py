@@ -18,24 +18,27 @@ If you ever swap FAISS for another vector store, this is the ONLY file
 that changes — the functions below keep the same inputs and outputs.
 """
 
-import os
 import json
-import numpy as np
+import os
+
 import faiss
+import numpy as np
+
 # New official Gemini SDK. Install with: pip install google-genai
 # (The old `google.generativeai` package is deprecated.)
 from google.genai import types
-
-# Client construction lives in gemini_client.py so a per-user key (BYOK) and
-# the server key go through the same cached factory. get_client() with no
-# argument returns the server-key client — the pre-BYOK behavior.
-from gemini_client import get_client
 
 # All settings live in config.py — the single source of truth for keys, model
 # names, paths, and tuning knobs. If config can't be imported, this file can't
 # run correctly, so we let the import fail loudly rather than fall back to stale
 # defaults that could silently drift out of sync with config.
 import config
+
+# Client construction lives in gemini_client.py so a per-user key (BYOK) and
+# the server key go through the same cached factory. get_client() with no
+# argument returns the server-key client — the pre-BYOK behavior.
+from gemini_client import get_client
+
 EMBED_MODEL = config.EMBED_MODEL          # e.g. "gemini-embedding-001"
 EMBED_DIM = config.EMBED_DIM              # vector length we request (must size the index)
 INDEX_PATH = config.INDEX_PATH            # where the FAISS index is saved
@@ -155,8 +158,8 @@ class StyleMemory:
             memory.add_chunks(chunks, source="my_essay.txt")
 
         `owner` tags whose writing this is (the server-key fallback uses
-        config.DEFAULT_OWNER; BYOK users get a hash of their key — see
-        security.owner_for_key); `source` records which upload it came from.
+        config.DEFAULT_OWNER; signed-in users get their Google account ID —
+        see security.current_user); `source` records which upload it came from.
         `client` is the genai client to embed with — omit it and the server
         key is used, which is exactly the pre-BYOK behavior.
 
@@ -260,7 +263,7 @@ class StyleMemory:
         Drop every chunk belonging to `owner` and return how many were removed.
 
         This is the engine behind the "forget me" / re-upload flow: a user
-        (identified by the hash of their Gemini key — see security.owner_for_key)
+        (identified by their Google account ID — see security.current_user)
         clears their own stored writing. It's also how the leftover `default`
         chunks get cleaned up.
 
@@ -299,7 +302,10 @@ class StyleMemory:
 
         # Swap in the rebuilt pair together so they can never drift apart.
         self.index = new_index
-        self.entries = [entry for entry, keep in zip(self.entries, keep_mask) if keep]
+        # strict=True: zip normally stops quietly at the shorter list. If entries and
+        # keep_mask ever differed in length, chunks would silently go missing; this
+        # makes it crash loudly instead (Ruff rule B905).
+        self.entries = [entry for entry, keep in zip(self.entries, keep_mask, strict=True) if keep]
 
         # Persist immediately: the delete isn't "real" until it survives a
         # restart, and load() reads both files, so we save() both here.
