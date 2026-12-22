@@ -1,0 +1,40 @@
+# Render Blueprint: the backend's hosting setup, written as code.
+#
+# Why a file instead of clicking in the dashboard ("infrastructure as code"):
+#   - The setup is versioned in git next to the code it runs, and reviewed
+#     like code. You can see exactly what changed and when.
+#   - The whole service can be rebuilt from scratch from this file.
+#
+# These values match the existing "writing-bud" service, so applying this
+# file shouldn't change how it runs. It only adds the new env vars.
+#
+# SECRETS NEVER GO IN THIS FILE: it's in a public repo. `sync: false` means
+# "this variable exists, but Render asks you for its value in the dashboard".
+# Docs: https://render.com/docs/blueprint-spec
+
+services:
+  - type: web
+    name: writing-bud
+    runtime: python
+    region: oregon
+    plan: free              # sleeps when idle; first request after that is slow (see DECISIONS.md)
+    branch: main
+    autoDeployTrigger: commit   # every push to main deploys
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn api:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health    # Render only switches to a new deploy once this answers
+    envVars:
+      # The OAuth client ID from Google Cloud Console. Not a secret (it also
+      # ships in the extension's manifest), but it doesn't exist yet, so
+      # Render will ask for it. Once you have it you can put it here as
+      # `value: ...` instead.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      # Postgres connection string (Supabase "connection string", or a
+      # Render Postgres). Contains the database password: secret.
+      - key: DATABASE_URL
+        sync: false
+      # Fernet secret that encrypts stored Gemini keys. Secret. Generate:
+      # python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+      - key: FERNET_KEY
+        sync: false

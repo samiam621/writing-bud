@@ -1,165 +1,78 @@
-"""
-ingestion.py
-============
-This file turns a raw uploaded file into clean, bite-sized text chunks.
-
-It deals ONLY with text — it never touches Gemini or FAISS. That separation is
-deliberate: file parsing is fiddly and format-specific, so keeping it isolated
-means adding PDF/Word support later can never break your search code.
-
-How it connects to the other files:
-
-    api.py / your script  ── calls ──►  ingest("essay.txt")  ── returns list[str]
-                                                                      │
-                                          embeddings.py ◄─────────────┘
-                                          embeddings.add_chunks(chunks, ...)
-
-So the handoff is exactly one line:
-
-    from ingestion import ingest
-    import embeddings
-
-    chunks = ingest("essay.txt")   # list[str]
-    embeddings.add_chunks(chunks, owner=..., source="essay.txt", client=...)
-
-`ingest()` is the only function other files need. The three helpers below
-(read_file, clean_text, chunk_text) are the steps it runs internally.
-"""
+"""Turns an uploaded file into clean, overlapping text chunks. Text only, no Gemini."""
 
 import os
 import re
 
-# Tuning knobs live in config.py — the single source of truth — so you tweak
-# them in one place. If config can't be imported the app can't run, so we let
-# that fail loudly rather than fall back to values that could drift out of sync.
 import config
 
-CHUNK_SIZE = config.CHUNK_SIZE        # characters per chunk
-CHUNK_OVERLAP = config.CHUNK_OVERLAP  # characters shared between neighbors
+CHUNK_SIZE = config.CHUNK_SIZE
+CHUNK_OVERLAP = config.CHUNK_OVERLAP
 
 
-# ---------------------------------------------------------------------------
-# STEP 1: read the file into one big string
-# ---------------------------------------------------------------------------
 def read_file(path: str) -> str:
-    """
-    Extract plain text from a file, picking the right reader by extension.
-
-    Input:  a path like "essays/my_essay.pdf"
-    Output: the file's text as one string.
-
-    Supports .txt / .md today, plus .pdf and .docx IF the optional libraries
-    are installed. Adding a new format later = adding one more `elif` here,
-    and nothing else in the project changes.
-    """
-    # os.path.splitext splits "file.pdf" -> ("file", ".pdf"). We lowercase the
-    # extension so ".PDF" and ".pdf" are treated the same.
+    """Plain text from a file, picking the reader by extension."""
     ext = os.path.splitext(path)[1].lower()
 
     if ext in (".txt", ".md"):
-        # Plain text: just open and read. utf-8 handles most characters safely.
         with open(path, "r", encoding="utf-8") as f:
             return f.read()
 
     elif ext == ".pdf":
         from pypdf import PdfReader
         reader = PdfReader(path)
-        # Pull text out of each page and join with newlines.
         return "\n".join(page.extract_text() or "" for page in reader.pages)
 
     elif ext == ".docx":
-        # Word docs need a library. Requires: pip install python-docx
         import docx
         document = docx.Document(path)
-        # A .docx is a list of paragraphs; join their text with newlines.
         return "\n".join(paragraph.text for paragraph in document.paragraphs)
 
     else:
-        # Fail clearly instead of silently returning nothing.
         raise ValueError(f"Unsupported file type: {ext}. Try .txt, .md, .pdf, or .docx")
 
 
-# ---------------------------------------------------------------------------
-# STEP 2: clean the text
-# ---------------------------------------------------------------------------
 def clean_text(text: str) -> str:
 
-    # \r\n (Windows newlines) -> \n so line handling is consistent.
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    # Multiple spaces/tabs -> one space.
     text = re.sub(r"[ \t]+", " ", text)
-    # 3+ newlines -> 2 (one blank line = a paragraph boundary).
+    # Keep at most one blank line: that's a paragraph boundary.
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
-# ---------------------------------------------------------------------------
-# STEP 3: split the text into overlapping chunks
-# ---------------------------------------------------------------------------
 def chunk_text(text: str) -> list[str]:
-    """
-    Slice a long string into chunks of ~CHUNK_SIZE characters, with
-    CHUNK_OVERLAP characters shared between neighboring chunks.
-
-    Why overlap? If we cut cleanly every 500 chars, a sentence's style could be
-    split across a boundary and lost. Overlap lets each chunk keep a bit of its
-    neighbor's tail, so no phrase falls through the cracks.
-
-    Input:  one long string.
-    Output: list of chunk strings — the format embeddings.py expects.
-
-    We move a window forward by (CHUNK_SIZE - CHUNK_OVERLAP) each step. Example
-    with size 500 / overlap 50: chunk 1 = chars 0-500, chunk 2 = chars 450-950,
-    chunk 3 = chars 900-1400, and so on.
-    """
+    """~CHUNK_SIZE-char windows; neighbors share CHUNK_OVERLAP chars so style isn't cut mid-sentence."""
     if not text:
         return []
 
     chunks = []
     start = 0
-    step = CHUNK_SIZE - CHUNK_OVERLAP  # how far the window advances each loop
+    step = CHUNK_SIZE - CHUNK_OVERLAP
 
-    # Safety: if someone sets overlap >= size, step would be <= 0 and loop forever.
+    # Overlap >= size would make step <= 0 and loop forever.
     if step <= 0:
         raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
 
     while start < len(text):
         end = start + CHUNK_SIZE
-        chunk = text[start:end].strip()   # grab the window, trim its edges
-        if chunk:                         # skip empty pieces
+        chunk = text[start:end].strip()
+        if chunk:
             chunks.append(chunk)
-        start += step                     # slide the window forward
+        start += step
 
     return chunks
 
 
-# ---------------------------------------------------------------------------
-# THE ONE PUBLIC FUNCTION: read -> clean -> chunk
-# ---------------------------------------------------------------------------
 def ingest(path: str) -> list[str]:
-    """
-    The single function other files call. Ties the three steps together.
-
-    Input:  a file path.
-    Output: list[str] of clean chunks, ready to hand straight to
-            embeddings.add_chunks(...).
-
-    Usage:
-        chunks = ingest("essay.txt")
-        embeddings.add_chunks(chunks, owner=..., source="essay.txt", client=...)
-    """
-    raw = read_file(path)      # step 1
-    cleaned = clean_text(raw)  # step 2
-    chunks = chunk_text(cleaned)  # step 3
+    """read -> clean -> chunk. The one function other files call."""
+    raw = read_file(path)
+    cleaned = clean_text(raw)
+    chunks = chunk_text(cleaned)
     return chunks
 
 
-# ---------------------------------------------------------------------------
-# quick manual test — runs only when you execute `python ingestion.py` directly
-# ---------------------------------------------------------------------------
+# Manual check: `python ingestion.py`. No AI needed.
 if __name__ == "__main__":
-    # Make a tiny sample file, ingest it, and print the chunks. No AI needed,
-    # so this is a fast way to confirm chunking works before wiring in embeddings.
     sample_path = "sample.txt"
     with open(sample_path, "w", encoding="utf-8") as f:
         f.write(
@@ -174,4 +87,4 @@ if __name__ == "__main__":
         print(f"--- chunk {i} ({len(chunk)} chars) ---")
         print(chunk[:120], "...\n")
 
-    os.remove(sample_path)  # clean up the temp file
+    os.remove(sample_path)

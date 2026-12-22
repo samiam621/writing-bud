@@ -15,9 +15,7 @@ token = encrypt_key(fake_key)
 assert token != fake_key
 assert decrypt_key(token) == fake_key
 
-# Same key twice gives two different tokens. Fernet mixes in a random IV each
-# time. Without that, equal tokens in the database would reveal which users
-# share a key, even though nobody can read the key itself.
+# Random IV each time: otherwise equal tokens would reveal users sharing a key.
 assert encrypt_key(fake_key) != token
 
 
